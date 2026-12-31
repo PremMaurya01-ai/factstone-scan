@@ -1,0 +1,31 @@
+name: FactStone Scan
+description: Scan a container image or a repository for known vulnerabilities, secrets and denied licenses, and stop the build when a policy says so.
+branding:
+  icon: shield
+  color: purple
+inputs:
+  image:
+    description: The local image to scan, as built in this job (my-app:latest). Scan it before it is pushed.
+    required: false
+  path:
+    description: The folder to scan when no image is given. The whole repository by default.
+    required: false
+    default: "."
+  url:
+    description: Your FactStone API's address (https). With token, FactStone judges the scan by your account's policies and keeps the run.
+    required: false
+  token:
+    description: Your account's workflow token, from Containers > Workflows in FactStone. Keep it in the repository's secrets.
+    required: false
+  fail-on:
+    description: Without FactStone, the lowest severity (critical, high, medium, low, none) of a vulnerability with a fix that stops the build.
+    required: false
+    default: high
+outputs:
+  result:
+    description: pass, warn (only audit policies failed), block, or skipped (FactStone was told not to scan this branch)
+  run-id:
+    description: The run's id in FactStone
+runs:
+  using: node24
+  main: scripts/imageGate.js

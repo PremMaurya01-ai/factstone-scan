@@ -1,0 +1,42 @@
+# The action tried on GitHub's own machine at each push: it must pass what is clean and stop what isn't.
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Scan this repository's files
+        id: files
+        uses: ./
+      - run: test "${{ steps.files.outputs.result }}" = pass
+  planted:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build an image with a made-up password in it
+        run: printf 'FROM busybox\nENV DB_PASSWORD=%s\n' "$(openssl rand -hex 12)" | docker build -t planted -
+      - name: Scan it
+        id: image
+        continue-on-error: true
+        uses: ./
+        with:
+          image: planted
+      - name: It must be blocked
+        run: test "${{ steps.image.outcome }}" = failure && test "${{ steps.image.outputs.result }}" = block
+  published:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'FROM busybox' | docker build -t clean -
+      - name: Scan as any other repository does
+        uses: PremMaurya01-ai/factstone-scan@v1
+        with:
+          image: clean
+          fail-on: none
