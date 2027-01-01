@@ -91,7 +91,7 @@ Outputs: `result` (`pass`, `warn`, `block` or `skipped`) and `run-id`.
 ## What it needs, and what it sends
 
 - A Linux runner with Docker, not running as root. GitHub's `ubuntu-latest` is one.
-- The scanners, [Trivy](https://github.com/aquasecurity/trivy), [Syft](https://github.com/anchore/syft) and [Grype](https://github.com/anchore/grype), are images pinned by digest. They read your files without network access. Their advisory databases are downloaded first, about 400 MB; an image with Java archives needs another 1 GB.
+- The scanners are images pinned by digest: [Syft](https://github.com/anchore/syft) lists packages and licenses, [Grype](https://github.com/anchore/grype) finds known vulnerabilities, and [Gitleaks](https://github.com/gitleaks/gitleaks) finds secrets. They read your files without network access. Grype's advisory database is downloaded first.
 - Your image and files stay on the runner. FactStone gets the findings: vulnerability ids, package names and versions, licenses, and each secret's kind, file and line, never its value.
 - If FactStone can't be reached, there is no verdict and the build stops.
 

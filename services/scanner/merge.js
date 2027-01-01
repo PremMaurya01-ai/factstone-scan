@@ -1,63 +1,43 @@
 "use strict";
 
-// What FactStone's two scanners say about one image, as one answer. Trivy reads the image itself; Grype
-// matches the package list Syft reads from it; each has its own advisory database. A finding names which
-// of them found it and the advisory it comes from, so every line can be checked against its source.
-// No finding is dropped: what only one of them finds is kept and says so, and what neither rates is listed apart.
+// What FactStone's scanners say about one image, as one answer: Syft's package list (with licenses and the system), what Grype
+// finds known vulnerable in it, and the secrets Gitleaks finds in its files. Each finding names the advisory it comes from, so
+// every line can be checked against its source, and what nobody rates is listed apart, not hidden.
+const { osOf } = require("../../connector/provider/aws/imageDetail");
+
 const RANK = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1 };
 const rated = (s) => (RANK[String(s ?? "").toUpperCase()] ? String(s).toUpperCase() : null);
 const number = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const text = (v, max) => String(v ?? "").slice(0, max);
 // an advisory link is shown as a link: only a web address is kept
 const web = (u) => (/^https:\/\//.test(String(u ?? "")) ? String(u) : null);
-// Debian and RPM put an epoch in front ("1:2.33"): one scanner may leave it out
-const bare = (version) => String(version ?? "").replace(/^\d+:/, "");
-// Trivy keeps a package's version in parts: put together as the package manager writes it (1:2.28-10)
-const full = (p) => `${p.Epoch ? `${p.Epoch}:` : ""}${p.Version ?? ""}${p.Release ? `-${p.Release}` : ""}`;
-const keyOf = (id, name, version) => `${id} ${name} ${bare(version)}`;
-// the two name a language package differently (Maven's group, Go's "v"); its purl without qualifiers is the same in both
-// checked on real Debian and Alpine images with Node, Python, Java and Go packages: no finding twice; what only one of them finds there is a package the other does not list or match
-const nameOf = (f) => (f.type === "OS" || !f.purl ? f.package : String(f.purl).split("?")[0].replace(/@.*$/, "").toLowerCase());
-const versionOf = (f) => (f.type === "OS" ? f.installed : String(f.installed ?? "").replace(/^(v|go)(?=\d)/, ""));
 // Grype lists every score it knows: the advisory's own CVSS 3 or 4 first, an old CVSS 2 only when nothing else exists
 function score(list) {
   const all = list.map((c) => ({ n: number(c.metrics?.baseScore), old: String(c.version ?? "").startsWith("2"), primary: c.type === "Primary" })).filter((c) => c.n !== null);
   const pick = [all.filter((c) => !c.old && c.primary), all.filter((c) => !c.old), all].find((l) => l.length);
   return pick ? Math.max(...pick.map((c) => c.n)) : null;
 }
-const OS_TYPES = new Set(["deb", "rpm", "apk", "debian", "ubuntu", "alpine", "redhat", "centos", "rocky", "alma", "amazon", "oracle", "suse", "photon", "wolfi", "chainguard", "cbl-mariner", "azurelinux"]);
-
-function fromTrivy(report) {
-  const out = [];
-  for (const r of report?.Results ?? [])
-    for (const v of r.Vulnerabilities ?? []) {
-      const cvss = Object.values(v.CVSS ?? {}).map((c) => number(c.V40Score) ?? number(c.V3Score) ?? number(c.V2Score)).filter((n) => n !== null);
-      const own = (v.CVSS?.[v.SeveritySource] && (number(v.CVSS[v.SeveritySource].V40Score) ?? number(v.CVSS[v.SeveritySource].V3Score))) ?? (cvss.length ? Math.max(...cvss) : null);
-      out.push({
-        id: v.VulnerabilityID, aliases: v.VendorIDs ?? [], package: v.PkgName, installed: v.InstalledVersion ?? "", purl: v.PkgIdentifier?.PURL ?? null, path: v.PkgPath ?? null,
-        // "" says no fix exists; the advisory's own word for why is kept as status
-        fixed: v.FixedVersion ?? "", status: v.Status ?? null, severity: rated(v.Severity), type: r.Class === "os-pkgs" ? "OS" : (r.Type ?? "").toUpperCase(),
-        cvss: own,
-        about: text(v.Title || v.Description, 240), url: web(v.PrimaryURL), layer: v.Layer?.DiffID ?? null, publishedAt: v.PublishedDate ?? null,
-        source: { engine: "TRIVY", name: v.DataSource?.Name ?? null, url: web(v.DataSource?.URL), severityFrom: v.SeveritySource ?? null, said: v.Severity ?? null, cvss: own },
-      });
-    }
-  return out;
-}
+const OS_TYPES = new Set(["deb", "rpm", "apk", "alpm", "debian", "ubuntu", "alpine", "redhat", "centos", "rocky", "alma", "amazon", "oracle", "suse", "photon", "wolfi", "chainguard", "cbl-mariner", "azurelinux"]);
+const typeOf = (type) => (OS_TYPES.has(type) ? "OS" : String(type ?? "").toUpperCase());
+const isCve = (id) => /^CVE-/.test(id);
 
 function fromGrype(report) {
   const out = [];
   for (const m of report?.matches ?? []) {
     const v = m.vulnerability ?? {};
     const a = m.artifact ?? {};
-    const related = (m.relatedVulnerabilities ?? []).map((r) => r.id).filter((id) => id && id !== v.id);
-    const cvss = score([...(v.cvss ?? []), ...(m.relatedVulnerabilities ?? []).flatMap((r) => r.cvss ?? [])]);
-    const epss = v.epss?.[0] ?? (m.relatedVulnerabilities ?? []).flatMap((r) => r.epss ?? [])[0];
-    out.push({
-      id: v.id, aliases: related, package: a.name, installed: a.version ?? "", purl: a.purl ?? null, path: a.locations?.[0]?.path ?? null,
-      fixed: (v.fix?.versions ?? []).join(", "), status: v.fix?.state ?? null, severity: rated(v.severity), type: OS_TYPES.has(a.type) ? "OS" : String(a.type ?? "").toUpperCase(),
-      cvss, about: text(v.description || m.relatedVulnerabilities?.[0]?.description, 240), url: web(v.dataSource),
-      layer: a.locations?.[0]?.layerID ?? null, publishedAt: null,
+    const related = m.relatedVulnerabilities ?? [];
+    const names = [...new Set([v.id, ...related.map((r) => r.id)].filter(Boolean))];
+    // a CVE is the name everyone can look up
+    // and one advisory of a distribution (ALAS, ELSA) can cover several: each is a finding of its own
+    const cves = isCve(v.id) ? [v.id] : names.filter(isCve);
+    const cvss = score([...(v.cvss ?? []), ...related.flatMap((r) => r.cvss ?? [])]);
+    const epss = v.epss?.[0] ?? related.flatMap((r) => r.epss ?? [])[0];
+    for (const id of cves.length ? cves : [v.id]) out.push({
+      id, aliases: names.filter((n) => n !== id && (cves.length < 2 || !isCve(n))), package: a.name, installed: a.version ?? "", purl: a.purl ?? null, path: a.locations?.[0]?.path ?? null,
+      // "" says no fix exists; the advisory's own word for why is kept as status
+      fixed: (v.fix?.versions ?? []).join(", "), status: v.fix?.state ?? null, severity: rated(v.severity), type: typeOf(a.type),
+      cvss, about: text(v.description || related[0]?.description, 240), url: web(v.dataSource), layer: a.locations?.[0]?.layerID ?? null, publishedAt: null,
       epss: epss ? { score: number(epss.epss), percentile: number(epss.percentile), date: epss.date ?? null } : null,
       // the day the fix was first seen in the distribution's own feed
       fixedAt: v.fix?.available?.[0]?.date ?? null,
@@ -67,59 +47,74 @@ function fromGrype(report) {
   return out;
 }
 
-/**
- * merge({ trivy, grype }) → { os, packages, licenses, secrets, findings, unrated, agreement }.
- * A finding: one vulnerability in one package. severity is the higher of what the two say (each one's own word is in sources);
- * fixed: the version that fixes it, "" when the advisory says there is none.
- * A scanner that didn't run (null) leaves its part out; findings then name the one that did.
- */
-function merge({ trivy, grype }) {
-  const byKey = new Map();
-  const add = (f) => {
-    // the same flaw under an advisory's own name (DSA, GHSA) and its CVE is one finding
-    const names = [f.id, ...f.aliases];
-    const keys = names.map((id) => keyOf(id, nameOf(f), versionOf(f)));
-    // one advisory of a distribution (ALAS, ELSA) can cover several CVEs: it is the other scanner's word on each of them
-    const hits = keys.filter((k) => byKey.has(k));
-    if (!hits.length) return void byKey.set(keys[0], { ...f, aliases: [...new Set(f.aliases)], sources: [f.source], source: undefined });
-    for (const key of hits) join(byKey.get(key), f, names);
+const day = () => new Date().toISOString().slice(0, 10);
+/** Syft's list → { os, packages }. A server's comes as CycloneDX, which FactStone wrote itself (inventory.js bom). */
+function fromSyft(list) {
+  const system = (id, version) => {
+    const ends = id && version ? osOf(id, version).supportEnds : null;
+    return id ? { family: id, version: version || null, endOfLife: Boolean(ends && ends < day()) } : null;
   };
-  const join = (held, f, names) => {
-    if (held.sources.some((s) => s.engine === f.source.engine)) return;
-    held.sources.push(f.source);
-    held.aliases = [...new Set([...held.aliases, ...names].filter((id) => id !== held.id))];
-    // a CVE is the name everyone can look up
-    if (!/^CVE-/.test(held.id) && /^CVE-/.test(f.id)) Object.assign(held, { id: f.id, aliases: [...new Set([held.id, ...held.aliases].filter((id) => id !== f.id))] });
-    // the score shown goes with the rating shown: both are the same scanner's
-    if ((RANK[f.severity] ?? 0) > (RANK[held.severity] ?? 0)) Object.assign(held, { severity: f.severity, cvss: f.cvss ?? held.cvss });
-    // a fix one of them knows comes with that one's status: "will not fix" beside a fixed version would contradict itself
-    if (!held.fixed && f.fixed) Object.assign(held, { fixed: f.fixed, status: f.status ?? held.status });
-    for (const k of ["status", "cvss", "about", "url", "layer", "purl", "path", "publishedAt", "epss", "fixedAt"]) if ((held[k] === null || held[k] === undefined || held[k] === "") && f[k]) held[k] = f[k];
-  };
-  for (const f of [...fromTrivy(trivy), ...fromGrype(grype)]) if (f.id && f.package) add(f);
-
-  const all = [...byKey.values()].map(({ source: _s, ...f }) => ({ ...f, epss: f.epss ?? null, fixedAt: f.fixedAt ?? null, foundBy: f.sources.map((s) => s.engine).sort() }));
-  const findings = all.filter((f) => f.severity).sort((a, b) => RANK[b.severity] - RANK[a.severity] || a.id.localeCompare(b.id) || a.package.localeCompare(b.package));
-  const both = findings.filter((f) => f.foundBy.length === 2).length;
-  const only = (engine) => findings.filter((f) => f.foundBy.length === 1 && f.foundBy[0] === engine).length;
-
-  // what only Trivy reads from the image's files is null, not empty, when Trivy didn't run: nobody looked
-  const packages = !trivy ? null : (trivy?.Results ?? []).flatMap((r) => (r.Packages ?? []).map((p) => ({ name: p.Name, version: full(p), type: r.Class === "os-pkgs" ? "OS" : (r.Type ?? "").toUpperCase(), purl: p.Identifier?.PURL ?? null, licenses: p.Licenses ?? [], layer: p.Layer?.DiffID ?? null })));
-  // Trivy names the image itself, "/in" here, for a secret in its own config: no file and no layer, and said once although ENV and build history both hold it
-  const own = (r, s) => trivy.ArtifactType === "container_image" && r.Target === trivy.ArtifactName && !s.Layer?.DiffID;
-  const secrets = !trivy ? null : (trivy.Results ?? []).flatMap((r) => (r.Secrets ?? []).filter((s, n, all) => !own(r, s) || all.findIndex((x) => x.RuleID === s.RuleID && own(r, x)) === n).map((s) => ({ rule: s.RuleID, category: s.Category ?? null, severity: rated(s.Severity), title: text(s.Title, 160), file: own(r, s) ? "the image's settings (ENV or build history)" : r.Target, line: own(r, s) ? null : (s.StartLine ?? null), layer: s.Layer?.DiffID ?? null })));
-  const os = trivy?.Metadata?.OS ? { family: trivy.Metadata.OS.Family ?? null, version: trivy.Metadata.OS.Name ?? null, endOfLife: trivy.Metadata.OS.EOSL === true } : null;
-  // Grype names the layer that last wrote the package database, not the one that brought the package: Trivy's package list knows
-  const cameWith = new Map((packages ?? []).filter((p) => p.type === "OS").map((p) => [p.name, p.layer]));
-  for (const f of all) if (f.type === "OS" && f.foundBy.length === 1 && f.foundBy[0] === "GRYPE") f.layer = cameWith.get(f.package) ?? null;
-  const left = all.filter((f) => !f.severity);
+  if (list.components) {
+    const os = list.components.find((c) => c.type === "operating-system");
+    return { os: system(os?.name, os?.version), packages: list.components.filter((c) => c !== os).map((c) => ({ name: c.name, version: c.version, type: "OS", purl: c.purl ?? null, licenses: [], layer: null })) };
+  }
+  const order = new Map((list.source?.metadata?.layers ?? []).map((l, n) => [l.digest, n]));
+  // the first layer that has it is the one it came with: a later one only wrote the package database again
+  const cameWith = (a) => (a.locations ?? []).map((l) => l.layerID).filter((id) => order.has(id)).sort((x, y) => order.get(x) - order.get(y))[0] ?? null;
+  // Syft names a license it can't tell by the SHA-256 of its text: that is no name
+  const licenses = (a) => [...new Set((a.licenses ?? []).map((l) => l.spdxExpression || l.value).filter((l) => l && !l.startsWith("sha256:")))];
   return {
-    os, packages, secrets, findings,
-    // neither rates these (Grype's "Negligible" or "Unknown", an advisory that isn't a flaw): listed apart, not hidden
-    unrated: left.length,
-    left: left.map((f) => ({ id: f.id, package: f.package, installed: f.installed, cvss: f.cvss ?? null, said: f.sources.map((s) => ({ engine: s.engine, said: s.said })) })),
-    agreement: { both, trivyOnly: only("TRIVY"), grypeOnly: only("GRYPE"), ran: [trivy && "TRIVY", grype && "GRYPE"].filter(Boolean) },
+    os: system(list.distro?.id, list.distro?.versionID || list.distro?.version),
+    packages: (list.artifacts ?? []).map((a) => ({ name: a.name, version: a.version ?? "", type: typeOf(a.type), purl: a.purl || null, licenses: licenses(a), layer: cameWith(a) })),
   };
 }
 
-module.exports = { merge, fromTrivy, fromGrype };
+// "Detected a Generic API Key, potentially exposing …" → "Generic API Key"
+const titleOf = (x) => {
+  const said = String(x.Description ?? "").replace(/^(?:[A-Z][a-z]+ (?:an? |the )(?:possible |potential )?)/, "").replace(/^pattern that (?:may|could) (?:indicate|resemble) (?:an? )?/, "").split(/[,.]| which | potentially /)[0].trim();
+  return text(said ? said[0].toUpperCase() + said.slice(1) : x.RuleID, 160);
+};
+/** Gitleaks' answer → each secret once for each file: { rule, title, file, line, layer }. layers: the layers' ids by number, as engines.js named their files. */
+function fromGitleaks(list, layers = []) {
+  const seen = new Set();
+  return list.flatMap((x) => {
+    const [, n, inner] = /^\/in\/(\d+)\.tar(?:\.gz|\.zst)?!(.*)$/.exec(x.File) ?? [];
+    const file = n === undefined ? x.File.replace(/^\/in\//, "") : `/${inner.replace(/^(?:\.?\/)+/, "")}`;
+    const key = `${n} ${file} ${x.StartLine} ${x.RuleID}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [{ rule: x.RuleID, category: null, severity: null, title: titleOf(x), file, line: x.StartLine ?? null, layer: n === undefined ? null : (layers[n] ?? null) }];
+  });
+}
+
+/**
+ * merge({ grype, syft, gitleaks, layers }) → { os, packages, secrets, findings, unrated, left, agreement }.
+ * A finding: one vulnerability in one package; fixed: the version that fixes it, "" when the advisory says there is none.
+ * A scanner that didn't run (null) leaves its part null, not empty: nobody looked.
+ */
+function merge({ grype, syft, gitleaks = null, layers = [] }) {
+  const { os, packages } = syft ? fromSyft(JSON.parse(syft)) : { os: null, packages: null };
+  const byKey = new Map();
+  for (const f of fromGrype(grype)) {
+    if (!f.id || !f.package) continue;
+    // the same package in two places, or the same flaw by an advisory's own name and its CVE, is one finding
+    const key = `${f.id} ${f.package} ${f.installed}`;
+    const held = byKey.get(key);
+    if (!held) byKey.set(key, f);
+    else Object.assign(held, { aliases: [...new Set([...held.aliases, ...f.aliases])], ...((RANK[f.severity] ?? 0) > (RANK[held.severity] ?? 0) && { severity: f.severity, cvss: f.cvss ?? held.cvss }), ...(!held.fixed && f.fixed && { fixed: f.fixed, status: f.status }) });
+  }
+  // Grype names the layer that last wrote the package database, not the one that brought the package: Syft's list knows
+  const cameWith = new Map((packages ?? []).map((p) => [`${p.name} ${p.version}`, p.layer]));
+  const all = [...byKey.values()].map(({ source, ...f }) => ({ ...f, layer: f.type === "OS" ? (cameWith.get(`${f.package} ${f.installed}`) ?? null) : f.layer, sources: [source], foundBy: [source.engine] }));
+  const findings = all.filter((f) => f.severity).sort((a, b) => RANK[b.severity] - RANK[a.severity] || a.id.localeCompare(b.id) || a.package.localeCompare(b.package));
+  const left = all.filter((f) => !f.severity);
+  return {
+    os, packages, secrets: gitleaks && fromGitleaks(gitleaks, layers), findings,
+    // nobody rates these ("Negligible", "Unknown", an advisory that isn't a flaw): listed apart, not hidden
+    unrated: left.length,
+    left: left.map((f) => ({ id: f.id, package: f.package, installed: f.installed, cvss: f.cvss ?? null, said: f.sources.map((s) => ({ engine: s.engine, said: s.said })) })),
+    agreement: { both: 0, trivyOnly: 0, grypeOnly: findings.length, ran: [grype && "GRYPE", gitleaks && "GITLEAKS"].filter(Boolean) },
+  };
+}
+
+module.exports = { merge, fromGrype, fromSyft, fromGitleaks };

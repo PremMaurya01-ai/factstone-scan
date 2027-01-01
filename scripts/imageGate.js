@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 "use strict";
-// A build's gate: scans a local image, or a repository's files, with FactStone's own engines (Trivy and Grype, the same
+// A build's gate: scans a local image, or a repository's files, with FactStone's own engines (Grype, Syft and Gitleaks, the same
 // as the worker's) and ends the build when it must not ship. Run it after `docker build`, before `docker push`:
 //   node scripts/imageGate.js my-app:latest [--fail-on critical|high|none]
 //   node scripts/imageGate.js --path .        (a repository that builds no image)
@@ -149,11 +149,11 @@ async function report({ target, kind, run, need, got, result, settings, user, co
     kind,
     ...(run && { run }),
     ...(config && { config }),
-    engines: { trivy: got.trivy || result.secrets !== null ? engines.ENGINES.trivy.version : null, grype: got.grype ? engines.ENGINES.grype.version : null, errors: Object.fromEntries(Object.entries(got.errors).map(([e, m]) => [e, cut(m, 600)])) },
+    engines: { gitleaks: result.secrets !== null ? engines.ENGINES.gitleaks.version : null, grype: got.grype ? engines.ENGINES.grype.version : null, errors: Object.fromEntries(Object.entries(got.errors).map(([e, m]) => [e, cut(m, 600)])) },
     scan: {
       ...(stopped && { stopped }),
       // what was really looked at: an engine that failed didn't look
-      looked: { vulns: need.vulns && Boolean(got.trivy || got.grype), secrets: need.secrets && result.secrets !== null, licenses: need.licenses && Boolean(got.trivy), packages: need.packages && Boolean(got.syft) },
+      looked: { vulns: need.vulns && Boolean(got.grype) && !got.errors.grype, secrets: need.secrets && result.secrets !== null, licenses: need.licenses && Boolean(got.syft), packages: need.packages && Boolean(got.syft) },
       ...(need.packages && got.syft && installed(JSON.parse(got.syft), result.os)),
       ...(!(need.packages && got.syft) && { os: result.os }),
       user: cut(user, 200) || null,
@@ -188,29 +188,23 @@ async function tellRun({ url, signIn }, at, body) {
 }
 
 const day = (at) => (at ? String(at).slice(0, 10) : "an unknown day");
-// today's advisory databases: a build machine usually starts with none. The jar index comes only when jars were found
-async function download(options, say) {
-  await say(options.java ? "Java packages found: getting the Java package index" : "Getting today's vulnerability advisories");
-  const now = await engines.update(options).catch(async (err) => {
+// today's advisory database: a build machine usually starts with none
+async function download(say) {
+  await say("Getting today's vulnerability advisories");
+  const now = await engines.update().catch(async (err) => {
     const held = await engines.databases();
-    if (!held.trivy || !held.grype) throw err;
+    if (!held.grype) throw err;
     await say(`The newest advisories couldn't be downloaded, those held are used: ${line(err.message).slice(0, 200)}`);
     return held;
   });
-  if (!options.java) await say(`Advisories ready: Trivy's of ${day(now.trivy?.updatedAt)}, Grype's of ${day(now.grype?.built)}`);
+  await say(`Advisories ready: Grype's of ${day(now.grype?.built)}`);
 }
 // what isn't needed doesn't run: with no policy about vulnerabilities, no advisory is downloaded either
 async function scan(dir, out, files, need, now, say) {
   if (need.vulns) {
     await now("DATABASES");
-    await download({ java: false }, say);
+    await download(say);
   }
-  await now("SCAN");
-  const got = await engines.scan(dir, out, files, need, say);
-  const jars = need.vulns && got.errors.trivy && got.syft && JSON.parse(got.syft).artifacts?.some((x) => x.type === "java-archive");
-  if (!jars) return got;
-  await now("DATABASES");
-  await download({ java: true }, say);
   await now("SCAN");
   return engines.scan(dir, out, files, need, say);
 }
@@ -300,9 +294,8 @@ async function main(argv, env = process.env) {
     let stopped = refused ? "WORKFLOW" : undefined;
     if (refused) await say("This workflow file was refused in FactStone: the image isn't scanned");
     // secrets first: they need no advisories, so a build they block ends in seconds and not after minutes of download
-    // shortcut: a large image is read twice by Trivy when it has no secret; one pass again if that takes longer than the download
     let held = null;
-    let got = { trivy: null, grype: null, syft: null, errors: {} };
+    let got = { grype: null, syft: null, gitleaks: null, errors: {} };
     if (need.secrets) {
       await step("SECRETS");
       const apart = path.join(dir, "secrets");
@@ -325,7 +318,7 @@ async function main(argv, env = process.env) {
     const secrets = held ?? [];
     // not looked for is said so: it isn't none found
     const counts = [need.vulns ? `${result.findings.length} vulnerabilities` : "vulnerabilities not looked for", need.secrets ? `${secrets.length} secrets in files${image ? `, ${settings.length} in settings` : ""}` : "secrets not looked for"].join(", ");
-    await say(`Scanned by ${["trivy", "grype", ...(need.packages ? ["syft"] : [])].filter((e) => got[e] || (e === "trivy" && held)).join(" and ") || "no engine: no policy that is on needs one"}; ${counts}`, ...Object.entries(got.errors).map(([engine, why]) => `${engine} did not run: ${line(why).slice(0, 200)}`));
+    await say(`Scanned by ${[held && "Gitleaks", got.syft && "Syft", got.grype && "Grype"].filter(Boolean).join(", ") || "no engine: no policy that is on needs one"}; ${counts}`, ...Object.entries(got.errors).map(([engine, why]) => `${engine} gives no answer: ${line(why).slice(0, 200)}`));
     let verdict;
     let judge;
     if (to) {
