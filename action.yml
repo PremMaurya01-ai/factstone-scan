@@ -1,5 +1,5 @@
 name: FactStone Scan
-description: Scan a container image or a repository for known vulnerabilities, secrets and denied licenses, and stop the build when a policy says so.
+description: Scan a container image or a repository for known vulnerabilities, secrets, denied licenses and dangerous infrastructure settings, and stop the build when a policy says so.
 branding:
   icon: shield
   color: purple

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 // A build's gate: scans a local image, or a repository's files, with FactStone's own engines (Grype, Syft and Gitleaks, the same
-// as the worker's) and ends the build when it must not ship. Run it after `docker build`, before `docker push`:
+// as the worker's, and Checkov for the repository's infrastructure files) and ends the build when it must not ship. Run it after `docker build`, before `docker push`:
 //   node scripts/imageGate.js my-app:latest [--fail-on critical|high|none]
 //   node scripts/imageGate.js --path .        (a repository that builds no image)
 // It is also the GitHub Action others use (action/action.yml): scripts/buildAction.js gathers this file and the few it needs,
@@ -10,7 +10,8 @@
 // With FACTSTONE_URL and either FACTSTONE_TOKEN (the account's workflow token) or, on GitHub, FACTSTONE_ACCOUNT (its id: GitHub
 // itself then says which repository this is, and no token is stored), the scan is sent to FactStone, which judges
 // it against the account's own container policies, keeps the run for the Pipelines tab and alerts on a block.
-// Without them the rules are fixed here: any secret, and a vulnerability with a fix at or above --fail-on.
+// With none of these the rules are fixed here: any secret, and a vulnerability with a fix at or above --fail-on. With only some of
+// them the build stops and says what is missing: a scan nobody at FactStone hears of must not look like one that passed there.
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -31,7 +32,7 @@ function reasons({ secrets = [], settings = [], findings = [] }, failOn = "HIGH"
   ];
 }
 
-const POLICY = { kev: "Known exploited vulnerabilities", critfix: "Severe vulnerabilities", secrets: "Secrets", root: "Runs as root", eol: "System past its support", license: "Denied licenses", health: "No health check", ports: "Remote access ports", buildfile: "Dockerfile habits" };
+const POLICY = { kev: "Known exploited vulnerabilities", critfix: "Severe vulnerabilities", secrets: "Secrets", root: "Runs as root", eol: "System past its support", license: "Denied licenses", health: "No health check", ports: "Remote access ports", buildfile: "Dockerfile habits", infra: "Dangerous infrastructure settings" };
 // names and paths come from someone's repository: one line, so none can start a command of the CI system's own
 const line = (v) => String(v ?? "").replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
 const cell = (v) => line(v).slice(0, 300).replace(/[&<>|`\\[\]*_~]/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -78,6 +79,29 @@ function signInOf({ token, account }, env = process.env, clock = Date.now) {
   };
 }
 
+// what started this build, as GitHub wrote it on the build machine; {}: another CI system, or a person's machine
+function eventOf(env) {
+  try {
+    return JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+  } catch {
+    return {};
+  }
+}
+/**
+ * Why FactStone can't be asked → null: it can. { why, stop }: stop is false when nothing is wrong with the workflow file (nobody
+ * asked for FactStone, or GitHub gives this pull request neither secrets nor a pass): the built-in rules then judge. Pure but for the event's file.
+ */
+function unasked({ url, token, account, signIn }, env = process.env) {
+  if (url && signIn) return null;
+  if (!url && !token && !account) return { stop: false, why: "not connected to FactStone" };
+  const pr = eventOf(env).pull_request;
+  const fork = Boolean(pr) && pr.head?.repo?.full_name !== pr.base?.repo?.full_name;
+  if (fork || env.GITHUB_ACTOR === "dependabot[bot]") return { stop: false, why: `GitHub gives a pull request ${fork ? "from a fork" : "of Dependabot's"} no secrets and no pass, so FactStone wasn't asked` };
+  if (!url) return { stop: true, why: `the FactStone step has ${token ? "a token" : "an account"} but no url: add url, your FactStone's address, under with:` };
+  if (account) return { stop: true, why: env.GITHUB_ACTIONS ? "GitHub gives this job no pass to sign in to FactStone with: add permissions: contents: read and id-token: write to the job" : "account works on GitHub alone, which says who the build is: give token instead" };
+  return { stop: true, why: "the FactStone step has a url but no account, and no token (or its secret is empty): add account, your account's id from Containers > Workflows in FactStone, under with:" };
+}
+
 /** What was asked, from the command line or from a GitHub Action's inputs → { image, path, failOn } or null. */
 function asked(argv, env = process.env) {
   const given = (name) => (env[`INPUT_${name}`] ?? "").trim();
@@ -114,13 +138,7 @@ function build(env = process.env) {
       return "";
     }
   };
-  // what started it, as GitHub wrote it on the build machine
-  let event = {};
-  try {
-    event = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
-  } catch {
-    // another CI system, or a person's machine
-  }
+  const event = eventOf(env);
   const said = event.pull_request?.title || event.head_commit?.message || env.CI_COMMIT_MESSAGE || git("log", "-1", "--format=%s");
   const more = { message: line(String(said).split("\n")[0]).trim().slice(0, 300), by: env.GITHUB_ACTOR || env.GITLAB_USER_LOGIN, event: env.GITHUB_EVENT_NAME || env.CI_PIPELINE_SOURCE, number: Number(env.GITHUB_RUN_NUMBER || env.CI_PIPELINE_IID) || undefined };
   // GitHub builds a pull request as if merged: its own last commit is the one people know
@@ -141,7 +159,7 @@ function build(env = process.env) {
 }
 
 /** The scan sent to FactStone and its verdict → { result, fails }. The image stays here: only what was found is sent. */
-async function report({ target, kind, run, need, got, result, settings, user, config, made, stopped }, { url, signIn }, env = process.env) {
+async function report({ target, kind, run, need, got, result, settings, user, config, made, stopped, infra, seen }, { url, signIn }, env = process.env) {
   const cut = (v, n) => String(v ?? "").slice(0, n);
   const body = {
     ...build(env),
@@ -149,16 +167,17 @@ async function report({ target, kind, run, need, got, result, settings, user, co
     kind,
     ...(run && { run }),
     ...(config && { config }),
-    engines: { gitleaks: result.secrets !== null ? engines.ENGINES.gitleaks.version : null, grype: got.grype ? engines.ENGINES.grype.version : null, errors: Object.fromEntries(Object.entries(got.errors).map(([e, m]) => [e, cut(m, 600)])) },
+    engines: { gitleaks: result.secrets !== null ? engines.ENGINES.gitleaks.version : null, grype: got.grype ? engines.ENGINES.grype.version : null, ...(infra?.found && { checkov: engines.ENGINES.checkov.version }), ...(seen && { syft: got.syft ? engines.ENGINES.syft.version : null, seen }), errors: Object.fromEntries(Object.entries(got.errors).map(([e, m]) => [e, cut(m, 600)])) },
     scan: {
       ...(stopped && { stopped }),
       // what was really looked at: an engine that failed didn't look
-      looked: { vulns: need.vulns && Boolean(got.grype) && !got.errors.grype, secrets: need.secrets && result.secrets !== null, licenses: need.licenses && Boolean(got.syft), packages: need.packages && Boolean(got.syft) },
+      looked: { vulns: need.vulns && Boolean(got.grype) && !got.errors.grype, secrets: need.secrets && result.secrets !== null, licenses: need.licenses && Boolean(got.syft), packages: need.packages && Boolean(got.syft), ...(infra && { infra: Boolean(infra.found) }) },
+      ...(infra?.found && { infra: { found: infra.found.slice(0, 2000).map((f) => ({ ...f, file: cut(f.file, 600), resource: cut(f.resource, 300) || null, skipped: cut(f.skipped, 300) || null })), unread: infra.unread.slice(0, 50).map((f) => cut(f, 600)), passed: infra.passed } }),
       ...(need.packages && got.syft && installed(JSON.parse(got.syft), result.os)),
       ...(!(need.packages && got.syft) && { os: result.os }),
       user: cut(user, 200) || null,
       ...(made && { made: { ...made, ports: made.ports.slice(0, 200).map((p) => cut(p, 20)) } }),
-      findings: result.findings.map((f) => ({ id: cut(f.id, 80), aliases: (f.aliases ?? []).slice(0, 20), severity: f.severity, package: cut(f.package, 300), installed: cut(f.installed, 200), fixed: cut(f.fixed, 200) })),
+      findings: result.findings.map((f) => ({ id: cut(f.id, 80), aliases: (f.aliases ?? []).slice(0, 20), severity: f.severity, package: cut(f.package, 300), installed: cut(f.installed, 200), fixed: cut(f.fixed, 200), ...(seen && { cvss: f.cvss ?? null, epss: f.epss?.score ?? null }) })),
       secrets: (result.secrets ?? []).map((s) => ({ title: cut(s.title || s.rule, 160), file: cut(s.file, 600), line: s.line ?? null })),
       settings: (need.secrets ? settings : []).map((s) => ({ name: cut(s.name, 100), from: s.from })),
       licenses: [...new Set((result.packages ?? []).flatMap((p) => p.licenses))].map((l) => cut(l, 200)).slice(0, 5000),
@@ -177,12 +196,15 @@ function installed(syft, os) {
   return { packages, os: os ?? (syft.distro?.id ? { family: String(syft.distro.id).slice(0, 60), version: syft.distro.versionID ? String(syft.distro.versionID).slice(0, 60) : null, endOfLife: false } : null) };
 }
 
-/** Tells FactStone something about the run beside its verdict. Only for the page: a failure never stops the build. → the answer's data or null */
+/** Tells FactStone something about the run beside its verdict. Only for the page: a failure never stops the build, but for a build it doesn't know: no verdict will come. → the answer's data or null */
 async function tellRun({ url, signIn }, at, body) {
   try {
     const answer = await fetch(`${url}/api/v1/pipeline/runs/${at}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${await signIn()}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
-    return answer.ok ? ((await answer.json()).data ?? null) : null;
-  } catch {
+    const said = await answer.json().catch(() => null);
+    if (answer.status === 401) throw Object.assign(new Error(`FactStone doesn't take this build (401${said?.message ? `: ${said.message}` : ""})`), { refused: true });
+    return answer.ok ? (said?.data ?? null) : null;
+  } catch (err) {
+    if (err.refused && at === "start") throw err;
     return null;
   }
 }
@@ -198,15 +220,30 @@ async function download(say) {
     return held;
   });
   await say(`Advisories ready: Grype's of ${day(now.grype?.built)}`);
+  return now.grype?.built ?? null;
 }
 // what isn't needed doesn't run: with no policy about vulnerabilities, no advisory is downloaded either
 async function scan(dir, out, files, need, now, say) {
+  let advisories = null;
   if (need.vulns) {
     await now("DATABASES");
-    await download(say);
+    advisories = await download(say);
   }
   await now("SCAN");
-  return engines.scan(dir, out, files, need, say);
+  return { ...(await engines.scan(dir, out, files, need, say)), advisories };
+}
+
+/** The repository's infrastructure files held to the checks FactStone asked for → { found, unread, passed }, or { error }: why nobody looked. */
+async function infraOf(files, out, checks) {
+  // names from outside go to a command line
+  const ids = checks.filter((id) => /^CKV2?_[A-Z0-9]+_\d+$/.test(id));
+  try {
+    if (!fs.readdirSync(files).length) return { error: "the repository isn't checked out on this machine: add actions/checkout before this step" };
+    fs.mkdirSync(out);
+    return await engines.infra(fs.realpathSync(files), out, ids);
+  } catch (err) {
+    return { error: err.message };
+  }
 }
 
 /** A local image written out as the engines read it, and its own settings → { layout, settings, user } */
@@ -251,6 +288,8 @@ async function main(argv, env = process.env) {
   const account = (env.INPUT_ACCOUNT || env.FACTSTONE_ACCOUNT || "").trim();
   const signIn = signInOf({ token, account }, env);
   // told before the scan, not after minutes of it
+  const alone = unasked({ url, token, account, signIn }, env);
+  if (alone?.stop) throw new Error(alone.why);
   const to = url && signIn ? { url: addressOf(url), signIn } : null;
   const target = image || (want.path === "." ? "repository files" : `repository files in ${want.path}`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-gate-"));
@@ -314,15 +353,26 @@ async function main(argv, env = process.env) {
     if (!stopped && (need.vulns || need.licenses || need.packages)) {
       got = await scan(layout, out, !image, { ...need, secrets: false }, step, say);
     }
+    // asked for by a FactStone that knows of it: an older one sends no list, and takes no answer
+    let infra = null;
+    if (!stopped && begun?.infra?.length) {
+      await step("INFRA");
+      await say("Checkov reads the infrastructure files: Terraform, CloudFormation, Kubernetes, Helm, Dockerfiles and workflows");
+      infra = await infraOf(image ? env.GITHUB_WORKSPACE || env.CI_PROJECT_DIR || process.cwd() : layout, path.join(dir, "infra"), begun.infra);
+      if (infra.found) await say(infra.found.length ? `Dangerous infrastructure settings found: ${infra.found.length}` : `No dangerous infrastructure setting found; checks passed: ${infra.passed}`, ...(infra.unread.length ? [`Not written in a way Checkov can read, so not checked: ${infra.unread.slice(0, 10).join(", ")}${infra.unread.length > 10 ? ` and ${infra.unread.length - 10} more` : ""}`] : []));
+    }
+    if (infra?.error) got.errors = { ...got.errors, checkov: infra.error };
     const result = { ...merge(got), secrets: held };
     const secrets = held ?? [];
+    // what the engines had before them, for the build's page: a count of nothing found means little without it
+    const seen = Array.isArray(begun?.infra) ? { ...(size && { layers: size.layers, bytes: size.bytes }), ...(got.syft && { packages: result.packages.length }), ...(got.grype && got.advisories && { advisories: got.advisories }) } : null;
     // not looked for is said so: it isn't none found
     const counts = [need.vulns ? `${result.findings.length} vulnerabilities` : "vulnerabilities not looked for", need.secrets ? `${secrets.length} secrets in files${image ? `, ${settings.length} in settings` : ""}` : "secrets not looked for"].join(", ");
-    await say(`Scanned by ${[held && "Gitleaks", got.syft && "Syft", got.grype && "Grype"].filter(Boolean).join(", ") || "no engine: no policy that is on needs one"}; ${counts}`, ...Object.entries(got.errors).map(([engine, why]) => `${engine} gives no answer: ${line(why).slice(0, 200)}`));
+    await say(`Scanned by ${[held && "Gitleaks", got.syft && "Syft", got.grype && "Grype", infra?.found && "Checkov"].filter(Boolean).join(", ") || "no engine: no policy that is on needs one"}; ${counts}`, ...Object.entries(got.errors).map(([engine, why]) => `${engine} gives no answer: ${line(why).slice(0, 200)}`));
     let verdict;
     let judge;
     if (to) {
-      verdict = await report({ target, kind, run, need, got, result, settings, user, config, made, stopped }, to, env);
+      verdict = await report({ target, kind, run, need, got, result, settings, user, config, made, stopped, infra, seen }, to, env);
       judge = "Judged by FactStone against this account's policies.";
       await say(`Judged by FactStone against this account's policies (run ${verdict.id})`);
       if (verdict.on?.length) await say(`Policies on, so checked: ${line(verdict.on.map((p) => POLICY[p] ?? p).join(", "))}`);
@@ -334,9 +384,8 @@ async function main(argv, env = process.env) {
       const fails = [by("secrets", (r) => r !== "VULNERABILITY_WITH_A_FIX"), by("critfix", (r) => r === "VULNERABILITY_WITH_A_FIX")].filter((f) => f.items.length).map((f) => ({ ...f, count: f.items.length }));
       verdict = { result: fails.length ? "block" : "pass", fails };
       judge = `Judged by the built-in rules: any secret, and a vulnerability with a fix at ${failOn} or above.`;
-      // a pull request from a fork gets no secrets from GitHub: said, so nobody takes this for the account's own verdict
-      const why = account && !token && !signIn ? "GitHub gives this build no pass (a pull request from a fork, or the workflow has no permissions: id-token: write), so FactStone wasn't asked" : url || token ? "FactStone's url, or its token or account, is missing, so FactStone wasn't asked" : "not connected to FactStone";
-      console.log(`  ${why}; ${judge[0].toLowerCase()}${judge.slice(1)}`);
+      // said, so nobody takes this for the account's own verdict
+      console.log(`  ${alone.why}; ${judge[0].toLowerCase()}${judge.slice(1)}`);
     }
     const told = verdict.fails.flatMap((f) => [
       `${f.block ? "BLOCK" : "AUDIT"} ${POLICY[f.policy] ?? line(f.name ?? f.policy)}: ${f.count} found`,
@@ -361,12 +410,13 @@ async function main(argv, env = process.env) {
   }
 }
 
-module.exports = { reasons, build, signInOf, summary, addressOf, asked, settingsOf, installed };
+module.exports = { reasons, build, signInOf, unasked, infraOf, summary, addressOf, asked, settingsOf, installed };
 if (require.main === module)
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (err) => {
-      console.error(`FactStone gate: no verdict, so the build stops: ${err.message}`);
+      console.error(`FactStone gate: no verdict, so the build stops: ${line(err.message)}`);
+      if (process.env.GITHUB_ACTIONS) console.log(`::error title=FactStone gave no verdict, so the build stops::${line(err.message).replace(/%/g, "%25")}`);
       process.exit(2);
     }
   );

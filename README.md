@@ -5,6 +5,7 @@ Scans what your build made, before it ships, and stops the build when a policy s
 - known vulnerabilities in system packages and in npm, pip, Maven, Go and other libraries
 - secrets left in files, in the image's `ENV` lines, labels and build history
 - licenses you don't allow, images that run as root, and systems past their support
+- with FactStone: dangerous settings in the repository's Terraform, CloudFormation, Kubernetes, Helm, Dockerfiles and GitHub workflows, such as SSH open to the whole internet, a public database or a privileged container
 
 It doesn't look for bugs in your own code: use a code analyser beside it for that.
 
@@ -50,7 +51,7 @@ jobs:
 
 ### Your GitHub account is connected to FactStone
 
-No token is needed. In FactStone, open **Containers > Workflows** and press **Set up** beside the repository: FactStone opens a pull request with the workflow file, or gives you the file to add yourself. The scan step then has `account` in place of `token`:
+No token is needed. In FactStone, open **Containers > Workflows** and press **Set up** beside the repository: FactStone writes the whole workflow file for you to copy. The scan step then has `account` in place of `token`:
 
 ```yaml
     permissions:
@@ -71,7 +72,9 @@ No token is needed. In FactStone, open **Containers > Workflows** and press **Se
 2. In your GitHub repository, open **Settings > Secrets and variables > Actions**. Add the secret `FACTSTONE_TOKEN`, and the variable `FACTSTONE_URL` with your FactStone API's https address.
 3. Add one of the steps above. To make it a condition of merging, require this job in the branch's protection rules.
 
-Without `url` and one of `account` and `token` the action works alone, by built-in rules: any secret stops the build, and so does a critical or high vulnerability that has a fix (`fail-on` changes the level). A pull request from a fork gets no secrets and no pass from GitHub, so it is judged that way too.
+With none of `url`, `account` and `token` the action works alone, by built-in rules: any secret stops the build, and so does a critical or high vulnerability that has a fix (`fail-on` changes the level). A pull request from a fork, or of Dependabot's, gets no secrets from GitHub, so it is judged that way too.
+
+With only some of them, or without the job's `id-token: write`, the step fails at once and says what is missing: a scan FactStone never hears of must not look like one that passed there.
 
 ## Inputs
 
@@ -91,8 +94,8 @@ Outputs: `result` (`pass`, `warn`, `block` or `skipped`) and `run-id`.
 ## What it needs, and what it sends
 
 - A Linux runner with Docker, not running as root. GitHub's `ubuntu-latest` is one.
-- The scanners are images pinned by digest: [Syft](https://github.com/anchore/syft) lists packages and licenses, [Grype](https://github.com/anchore/grype) finds known vulnerabilities, and [Gitleaks](https://github.com/gitleaks/gitleaks) finds secrets. They read your files without network access. Grype's advisory database is downloaded first.
-- Your image and files stay on the runner. FactStone gets the findings: vulnerability ids, package names and versions, licenses, and each secret's kind, file and line, never its value.
+- The scanners are images pinned by digest: [Syft](https://github.com/anchore/syft) lists packages and licenses, [Grype](https://github.com/anchore/grype) finds known vulnerabilities, [Gitleaks](https://github.com/gitleaks/gitleaks) finds secrets, and [Checkov](https://github.com/bridgecrewio/checkov) reads the infrastructure files (about 800 MB, fetched only when that policy is on). They read your files without network access. Grype's advisory database is downloaded first.
+- Your image and files stay on the runner. FactStone gets the findings: vulnerability ids, package names and versions, licenses, each secret's kind, file and line, never its value, and each dangerous setting's file, line and resource.
 - If FactStone can't be reached, there is no verdict and the build stops.
 
 On another CI system with Docker and Node 20 or newer, run the same file: `node scripts/imageGate.js my-app:latest`, with `FACTSTONE_URL` and `FACTSTONE_TOKEN` in the environment.

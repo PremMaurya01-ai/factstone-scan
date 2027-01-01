@@ -4,7 +4,8 @@
 // can be moved to other code, as happened to a well-known scanner in March 2026; a digest can't).
 // A scan runs with no network, no capabilities, a read-only root and as an unprivileged user: an image
 // under scan is someone else's files, and is only ever read, never run.
-// Grype finds known vulnerabilities, in the package list Syft reads (licenses too); Gitleaks finds secrets in files.
+// Grype finds known vulnerabilities, in the package list Syft reads (licenses too); Gitleaks finds secrets in files. Checkov reads
+// a repository's infrastructure files, in a build only: an image in a registry has none.
 // shortcut: the engines run through Docker on the worker's host; ship them as binaries in the worker's own image when production has no Docker socket
 const { spawn, spawnSync } = require("child_process");
 const crypto = require("crypto");
@@ -16,6 +17,7 @@ const ENGINES = {
   gitleaks: { name: "Gitleaks", version: "8.30.1", image: "ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f" },
   syft: { name: "Syft", version: "1.57.2", image: "ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a" },
   grype: { name: "Grype", version: "0.122.1", image: "ghcr.io/anchore/grype@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c" },
+  checkov: { name: "Checkov", version: "3.4.20", image: "bridgecrew/checkov@sha256:1c5f618d66e66483f015ece1beded362239ab77ac9de6841a3c89c44b2dadfb3" },
 };
 const home = () => process.env.SCANNER_DIR || path.join(os.homedir(), ".cache", "factstone-scanner");
 const SCAN_MS = 15 * 60 * 1000;
@@ -79,6 +81,9 @@ useDefault = true
 [[allowlists]]
 description = "an image's operating system"
 paths = ['''\.tar(\.gz|\.zst)?!(\./)?(usr/(share|lib|lib64|libexec|bin|sbin|src)|usr/(local/)?include|lib|lib64|bin|sbin|var/cache|var/lib/(dpkg|apt|rpm|dnf|yum))/''']
+[[allowlists]]
+description = "the self-signed key Debian makes for tests: nobody trusts it"
+paths = ['''\.tar(\.gz|\.zst)?!(\./)?etc/ssl/private/ssl-cert-snakeoil\.key$''']
 [[allowlists]]
 description = "other people's packages"
 paths = ['''(^|/)(node_modules|site-packages|dist-packages|\.yarn|go/pkg/mod)/''', '''(^|/)(gems|specifications)/[^/]+-[0-9]''']
@@ -157,6 +162,28 @@ async function scan(dir, out, files = false, need = { vulns: true, secrets: true
   return { ...(await read(out, errors, { grype: need.vulns, gitleaks: need.secrets, syft: list })), layers };
 }
 
+const FILE_KINDS = ["terraform", "cloudformation", "kubernetes", "helm", "dockerfile", "github_actions"];
+/**
+ * The infrastructure files in dir, held to these of Checkov's checks → { found: [{ id, file, line, resource, skipped }], unread: [file], passed: how many held }.
+ * skipped: the reason a comment in the file gives for leaving the check out; it is told, and doesn't count as fixed.
+ */
+async function infra(dir, out, checks) {
+  const answer = path.join(out, "results_json.json");
+  // --directory=: written as two words, Checkov also takes its settings from a file in that folder, and a repository could switch its own checks off
+  await run([...box({}), "-w", "/tmp", ...mount(dir, "/in", true), ...mount(out, "/out"), ENGINES.checkov.image, "--directory=/in", "-o", "json", "--output-file-path", "/out", "--soft-fail", "--compact", "--skip-download",
+    "--framework", ...FILE_KINDS, "--check", checks.join(",")], 5 * 60 * 1000);
+  // one answer for each kind of file; with none of them, one without results
+  const kinds = [await json(answer)].flat();
+  const all = (key) => kinds.flatMap((k) => (k.results?.[key] ?? []).map((of) => ({ of, helm: k.check_type === "helm" })));
+  const told = ({ of: c, helm }) => {
+    const parts = String(c.file_path ?? "").split("/").filter(Boolean);
+    // Helm writes a chart out under its own name (chart/<name>/templates/…): the repository has no such folder, and other lines
+    const n = helm ? parts.findIndex((_, i) => fs.existsSync(path.join(dir, ...parts.toSpliced(i, 1)))) : -1;
+    return { id: c.check_id, file: (n < 0 ? parts : parts.toSpliced(n, 1)).join("/"), line: helm ? null : (c.file_line_range?.[0] ?? null), resource: c.resource ?? null, skipped: c.check_result?.suppress_comment ?? null };
+  };
+  return { found: [...all("failed_checks"), ...all("skipped_checks")].map(told), unread: [...new Set(all("parsing_errors").map(({ of }) => String(of).replace(/^\/in\//, "")))], passed: kinds.reduce((n, k) => n + (k.summary?.passed ?? 0), 0) };
+}
+
 /** A folder of files (a Lambda function's code, unzipped) → the same answer as scan(). */
 const scanFiles = (dir, out) => scan(dir, out, true);
 
@@ -205,4 +232,4 @@ async function read(out, errors, ran) {
   return { ...got, syft: syft && Buffer.from(JSON.stringify(syft)), errors: unknown ? { ...errors, grype: unknown } : errors };
 }
 
-module.exports = { ENGINES, stop, update, databases, scan, scanFiles, scanInventory, unzip, rematch, home };
+module.exports = { ENGINES, stop, update, databases, scan, infra, scanFiles, scanInventory, unzip, rematch, home };

@@ -30,6 +30,18 @@ jobs:
           image: planted
       - name: It must be blocked
         run: test "${{ steps.image.outcome }}" = failure && test "${{ steps.image.outputs.result }}" = block
+  half:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: FactStone's address, and no account
+        id: half
+        continue-on-error: true
+        uses: ./
+        with:
+          url: https://factstone.example.com
+      - name: It must fail, not pass by the built-in rules
+        run: test "${{ steps.half.outcome }}" = failure && test -z "${{ steps.half.outputs.result }}"
   published:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
