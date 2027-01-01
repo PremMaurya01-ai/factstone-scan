@@ -7,7 +7,8 @@
 // It is also the GitHub Action others use (action/action.yml): scripts/buildAction.js gathers this file and the few it needs,
 // so it may require nothing but Node itself and those. The databases are downloaded when this machine has none.
 // Exit 0: may ship. 1: blocked (each reason printed). 2: the scan itself couldn't run, or FactStone couldn't be asked.
-// With FACTSTONE_URL and FACTSTONE_TOKEN set (the account's pipeline token), the scan is sent to FactStone, which judges
+// With FACTSTONE_URL and either FACTSTONE_TOKEN (the account's workflow token) or, on GitHub, FACTSTONE_ACCOUNT (its id: GitHub
+// itself then says which repository this is, and no token is stored), the scan is sent to FactStone, which judges
 // it against the account's own container policies, keeps the run for the Pipelines tab and alerts on a block.
 // Without them the rules are fixed here: any secret, and a vulnerability with a fix at or above --fail-on.
 const fs = require("node:fs");
@@ -54,6 +55,27 @@ function addressOf(url) {
   const u = new URL(url);
   if (u.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)) throw new Error("FACTSTONE_URL must be https: the token would be sent in the open.");
   return u.href.replace(/\/+$/, "");
+}
+
+const FRESH_MS = 3 * 60 * 1000;
+/**
+ * How this build signs in to FactStone → a function that gives the token, or null: it can't. A stored token, or a pass GitHub
+ * signs for this repository and this one account; that is good for minutes and a scan takes longer, so a new one is asked for in between.
+ */
+function signInOf({ token, account }, env = process.env, clock = Date.now) {
+  if (token) return async () => token;
+  const [from, by] = [env.ACTIONS_ID_TOKEN_REQUEST_URL, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
+  if (!account || !from || !by) return null;
+  let held = null;
+  return async () => {
+    if (held && clock() - held.at < FRESH_MS) return held.token;
+    const answer = await fetch(`${from}&audience=${encodeURIComponent(`factstone:${account}`)}`, { headers: { authorization: `Bearer ${by}` }, signal: AbortSignal.timeout(15000) });
+    const pass = answer.ok && (await answer.json()).value;
+    if (!pass) throw new Error(`GitHub gave this build no pass (${answer.status})`);
+    console.log(`::add-mask::${line(pass)}`);
+    held = { token: pass, at: clock() };
+    return pass;
+  };
 }
 
 /** What was asked, from the command line or from a GitHub Action's inputs → { image, path, failOn } or null. */
@@ -119,7 +141,7 @@ function build(env = process.env) {
 }
 
 /** The scan sent to FactStone and its verdict → { result, fails }. The image stays here: only what was found is sent. */
-async function report({ target, kind, run, need, got, result, settings, user, config, made, stopped }, { url, token }, env = process.env) {
+async function report({ target, kind, run, need, got, result, settings, user, config, made, stopped }, { url, signIn }, env = process.env) {
   const cut = (v, n) => String(v ?? "").slice(0, n);
   const body = {
     ...build(env),
@@ -142,7 +164,7 @@ async function report({ target, kind, run, need, got, result, settings, user, co
       licenses: [...new Set((result.packages ?? []).flatMap((p) => p.licenses))].map((l) => cut(l, 200)).slice(0, 5000),
     },
   };
-  const answer = await fetch(`${url}/api/v1/pipeline/runs`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(60000) });
+  const answer = await fetch(`${url}/api/v1/pipeline/runs`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${await signIn()}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(60000) });
   const said = await answer.json().catch(() => null);
   // no verdict is not a pass: the build stops until FactStone answers
   if (!answer.ok || !said?.data?.result) throw new Error(`FactStone didn't judge the scan (${answer.status}${said?.message ? `: ${said.message}` : ""})`);
@@ -156,9 +178,9 @@ function installed(syft, os) {
 }
 
 /** Tells FactStone something about the run beside its verdict. Only for the page: a failure never stops the build. → the answer's data or null */
-async function tellRun({ url, token }, at, body) {
+async function tellRun({ url, signIn }, at, body) {
   try {
-    const answer = await fetch(`${url}/api/v1/pipeline/runs/${at}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+    const answer = await fetch(`${url}/api/v1/pipeline/runs/${at}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${await signIn()}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
     return answer.ok ? ((await answer.json()).data ?? null) : null;
   } catch {
     return null;
@@ -232,8 +254,10 @@ async function main(argv, env = process.env) {
   const url = (env.INPUT_URL || env.FACTSTONE_URL || "").trim();
   const token = (env.INPUT_TOKEN || env.FACTSTONE_TOKEN || "").trim();
   if (token && env.GITHUB_ACTIONS) console.log(`::add-mask::${line(token)}`);
+  const account = (env.INPUT_ACCOUNT || env.FACTSTONE_ACCOUNT || "").trim();
+  const signIn = signInOf({ token, account }, env);
   // told before the scan, not after minutes of it
-  const to = url && token ? { url: addressOf(url), token } : null;
+  const to = url && signIn ? { url: addressOf(url), signIn } : null;
   const target = image || (want.path === "." ? "repository files" : `repository files in ${want.path}`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-gate-"));
   const kind = image ? "IMAGE" : "FILES";
@@ -318,7 +342,8 @@ async function main(argv, env = process.env) {
       verdict = { result: fails.length ? "block" : "pass", fails };
       judge = `Judged by the built-in rules: any secret, and a vulnerability with a fix at ${failOn} or above.`;
       // a pull request from a fork gets no secrets from GitHub: said, so nobody takes this for the account's own verdict
-      console.log(`  ${url || token ? "FACTSTONE_URL or FACTSTONE_TOKEN is missing, so FactStone wasn't asked" : "not connected to FactStone"}; ${judge[0].toLowerCase()}${judge.slice(1)}`);
+      const why = account && !token && !signIn ? "GitHub gives this build no pass (a pull request from a fork, or the workflow has no permissions: id-token: write), so FactStone wasn't asked" : url || token ? "FactStone's url, or its token or account, is missing, so FactStone wasn't asked" : "not connected to FactStone";
+      console.log(`  ${why}; ${judge[0].toLowerCase()}${judge.slice(1)}`);
     }
     const told = verdict.fails.flatMap((f) => [
       `${f.block ? "BLOCK" : "AUDIT"} ${POLICY[f.policy] ?? line(f.name ?? f.policy)}: ${f.count} found`,
@@ -343,7 +368,7 @@ async function main(argv, env = process.env) {
   }
 }
 
-module.exports = { reasons, build, summary, addressOf, asked, settingsOf, installed };
+module.exports = { reasons, build, signInOf, summary, addressOf, asked, settingsOf, installed };
 if (require.main === module)
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),

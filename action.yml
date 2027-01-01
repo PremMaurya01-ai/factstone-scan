@@ -12,10 +12,13 @@ inputs:
     required: false
     default: "."
   url:
-    description: Your FactStone API's address (https). With token, FactStone judges the scan by your account's policies and keeps the run.
+    description: Your FactStone API's address (https). With account or token, FactStone judges the scan by your account's policies and keeps the run.
+    required: false
+  account:
+    description: Your account's id in FactStone, when the repository's GitHub account is connected there. GitHub then says which repository this is, and no token is needed. The job needs the permission id-token write.
     required: false
   token:
-    description: Your account's workflow token, from Containers > Workflows in FactStone. Keep it in the repository's secrets.
+    description: Without a connected GitHub account, your account's workflow token, from Containers > Workflows in FactStone. Keep it in the repository's secrets.
     required: false
   fail-on:
     description: Without FactStone, the lowest severity (critical, high, medium, low, none) of a vulnerability with a fix that stops the build.

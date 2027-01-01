@@ -48,11 +48,30 @@ jobs:
 
 ## Set it up
 
+### Your GitHub account is connected to FactStone
+
+No token is needed. In FactStone, open **Containers > Workflows** and press **Set up** beside the repository: FactStone opens a pull request with the workflow file, or gives you the file to add yourself. The scan step then has `account` in place of `token`:
+
+```yaml
+    permissions:
+      contents: read
+      id-token: write   # GitHub tells FactStone which repository this is
+    steps:
+      # …
+      - uses: PremMaurya01-ai/factstone-scan@v1
+        with:
+          image: my-app:${{ github.sha }}
+          url: https://factstone.example.com
+          account: 00000000-0000-0000-0000-000000000000
+```
+
+### It isn't connected
+
 1. In FactStone, open **Containers > Workflows** and make a workflow token. It is shown once.
 2. In your GitHub repository, open **Settings > Secrets and variables > Actions**. Add the secret `FACTSTONE_TOKEN`, and the variable `FACTSTONE_URL` with your FactStone API's https address.
 3. Add one of the steps above. To make it a condition of merging, require this job in the branch's protection rules.
 
-Without `url` and `token` the action works alone, by built-in rules: any secret stops the build, and so does a critical or high vulnerability that has a fix (`fail-on` changes the level). A pull request from a fork gets no secrets from GitHub, so it is judged that way too.
+Without `url` and one of `account` and `token` the action works alone, by built-in rules: any secret stops the build, and so does a critical or high vulnerability that has a fix (`fail-on` changes the level). A pull request from a fork gets no secrets and no pass from GitHub, so it is judged that way too.
 
 ## Inputs
 
@@ -61,7 +80,8 @@ Without `url` and `token` the action works alone, by built-in rules: any secret 
 | `image` | none | The local image to scan |
 | `path` | `.` | The folder to scan when no image is given |
 | `url` | none | Your FactStone API's https address |
-| `token` | none | Your account's workflow token |
+| `account` | none | Your account's id in FactStone, when the GitHub account is connected there |
+| `token` | none | Your account's workflow token, when it isn't |
 | `fail-on` | `high` | Without FactStone: the lowest severity that stops the build |
 
 Every build is scanned on its own branch. To scan only some branches, open the repository in **Containers > Workflows** and choose them: other branches then build without a scan, and are listed as not scanned.
