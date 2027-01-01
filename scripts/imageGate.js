@@ -209,6 +209,15 @@ async function tellRun({ url, signIn }, at, body) {
   }
 }
 
+/** The run begun in FactStone, which says what to look for. Asked three times: a server that restarts for a moment would leave out what only it asks for. → tellRun's answer */
+async function startRun(to, body, wait = 4000) {
+  for (let tries = 3; ; tries--) {
+    const begun = await tellRun(to, "start", body);
+    if (begun || tries === 1) return begun;
+    await new Promise((done) => setTimeout(done, wait));
+  }
+}
+
 const day = (at) => (at ? String(at).slice(0, 10) : "an unknown day");
 // today's advisory database: a build machine usually starts with none
 async function download(say) {
@@ -294,7 +303,7 @@ async function main(argv, env = process.env) {
   const target = image || (want.path === "." ? "repository files" : `repository files in ${want.path}`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-gate-"));
   const kind = image ? "IMAGE" : "FILES";
-  const begun = to && (await tellRun(to, "start", { ...build(env), image: target.slice(0, 600), kind }));
+  const begun = to && (await startRun(to, { ...build(env), image: target.slice(0, 600), kind }));
   const run = begun?.id;
   // each line goes to the build's own log and, as it happens, to the build's page in FactStone
   const say = async (...texts) => {
@@ -327,6 +336,7 @@ async function main(argv, env = process.env) {
     const none = { vulns: false, secrets: false, licenses: false, packages: false };
     const refused = Boolean(begun?.stops?.workflow);
     const { layout, settings, user, config, made, size } = refused ? { settings: [], user: null } : image ? open(image, dir) : { layout: fs.realpathSync(want.path), settings: [], user: null };
+    if (to && !begun) console.log("  FactStone didn't answer as the scan began, so it isn't shown live and the infrastructure files aren't looked at");
     if (size) await say(`Image read: ${size.layers} layers, ${(size.bytes / 1e6).toFixed(1)} MB, runs as ${user || "root"}`);
     // FactStone's policies say what to look for; not told: everything but the package list
     let need = refused ? none : (begun?.need ?? { vulns: true, secrets: true, licenses: true, packages: false });
@@ -410,7 +420,7 @@ async function main(argv, env = process.env) {
   }
 }
 
-module.exports = { reasons, build, signInOf, unasked, infraOf, summary, addressOf, asked, settingsOf, installed };
+module.exports = { reasons, build, startRun, signInOf, unasked, infraOf, summary, addressOf, asked, settingsOf, installed };
 if (require.main === module)
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
