@@ -30,6 +30,20 @@ jobs:
           image: planted
       - name: It must be blocked
         run: test "${{ steps.image.outcome }}" = failure && test "${{ steps.image.outputs.result }}" = block
+  installed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: An old package that is installed, with no lock file to name it
+        run: mkdir -p old/node_modules/lodash && echo '{"name":"lodash","version":"4.17.20"}' > old/node_modules/lodash/package.json
+      - name: Scan the folder
+        id: folder
+        continue-on-error: true
+        uses: ./
+        with:
+          path: old
+      - name: It must be blocked
+        run: test "${{ steps.folder.outputs.result }}" = block
   half:
     runs-on: ubuntu-latest
     steps:

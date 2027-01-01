@@ -12,10 +12,10 @@ inputs:
     required: false
     default: "."
   url:
-    description: Your FactStone API's address (https). With account or token, FactStone judges the scan by your account's policies and keeps the run.
+    description: Your FactStone API's address (https). FactStone then judges the scan by your account's policies and keeps the run.
     required: false
   account:
-    description: Your account's id in FactStone, when the repository's GitHub account is connected there. GitHub then says which repository this is, and no token is needed. The job needs the permission id-token write.
+    description: Only when your FactStone workspace has several AWS accounts, the id of the one whose policies judge this build. Otherwise FactStone knows it from the repository. The job needs the permission id-token write.
     required: false
   token:
     description: Without a connected GitHub account, your account's workflow token, from Containers > Workflows in FactStone. Keep it in the repository's secrets.

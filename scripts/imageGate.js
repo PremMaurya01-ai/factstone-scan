@@ -7,8 +7,8 @@
 // It is also the GitHub Action others use (action/action.yml): scripts/buildAction.js gathers this file and the few it needs,
 // so it may require nothing but Node itself and those. The databases are downloaded when this machine has none.
 // Exit 0: may ship. 1: blocked (each reason printed). 2: the scan itself couldn't run, or FactStone couldn't be asked.
-// With FACTSTONE_URL and either FACTSTONE_TOKEN (the account's workflow token) or, on GitHub, FACTSTONE_ACCOUNT (its id: GitHub
-// itself then says which repository this is, and no token is stored), the scan is sent to FactStone, which judges
+// With FACTSTONE_URL and either FACTSTONE_TOKEN (the account's workflow token) or, on GitHub, the job's permission id-token: write
+// (GitHub itself then says which repository this is, and no token is stored; FACTSTONE_ACCOUNT names the account when a workspace has several), the scan is sent to FactStone, which judges
 // it against the account's own container policies, keeps the run for the Pipelines tab and alerts on a block.
 // With none of these the rules are fixed here: any secret, and a vulnerability with a fix at or above --fail-on. With only some of
 // them the build stops and says what is missing: a scan nobody at FactStone hears of must not look like one that passed there.
@@ -61,16 +61,17 @@ function addressOf(url) {
 const FRESH_MS = 3 * 60 * 1000;
 /**
  * How this build signs in to FactStone → a function that gives the token, or null: it can't. A stored token, or a pass GitHub
- * signs for this repository and this one account; that is good for minutes and a scan takes longer, so a new one is asked for in between.
+ * signs for this repository and this one account, or for this FactStone, which knows whose the repository is; that is good for minutes and a scan takes longer, so a new one is asked for in between.
  */
-function signInOf({ token, account }, env = process.env, clock = Date.now) {
+function signInOf({ token, account, url }, env = process.env, clock = Date.now) {
   if (token) return async () => token;
   const [from, by] = [env.ACTIONS_ID_TOKEN_REQUEST_URL, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
-  if (!account || !from || !by) return null;
+  if (!(account || url) || !from || !by) return null;
+  const audience = `factstone:${account || new URL(url).origin}`;
   let held = null;
   return async () => {
     if (held && clock() - held.at < FRESH_MS) return held.token;
-    const answer = await fetch(`${from}&audience=${encodeURIComponent(`factstone:${account}`)}`, { headers: { authorization: `Bearer ${by}` }, signal: AbortSignal.timeout(15000) });
+    const answer = await fetch(`${from}&audience=${encodeURIComponent(audience)}`, { headers: { authorization: `Bearer ${by}` }, signal: AbortSignal.timeout(15000) });
     const pass = answer.ok && (await answer.json()).value;
     if (!pass) throw new Error(`GitHub gave this build no pass (${answer.status})`);
     console.log(`::add-mask::${line(pass)}`);
@@ -98,8 +99,7 @@ function unasked({ url, token, account, signIn }, env = process.env) {
   const fork = Boolean(pr) && pr.head?.repo?.full_name !== pr.base?.repo?.full_name;
   if (fork || env.GITHUB_ACTOR === "dependabot[bot]") return { stop: false, why: `GitHub gives a pull request ${fork ? "from a fork" : "of Dependabot's"} no secrets and no pass, so FactStone wasn't asked` };
   if (!url) return { stop: true, why: `the FactStone step has ${token ? "a token" : "an account"} but no url: add url, your FactStone's address, under with:` };
-  if (account) return { stop: true, why: env.GITHUB_ACTIONS ? "GitHub gives this job no pass to sign in to FactStone with: add permissions: contents: read and id-token: write to the job" : "account works on GitHub alone, which says who the build is: give token instead" };
-  return { stop: true, why: "the FactStone step has a url but no account, and no token (or its secret is empty): add account, your account's id from Containers > Workflows in FactStone, under with:" };
+  return { stop: true, why: env.GITHUB_ACTIONS ? "GitHub gives this job no pass to sign in to FactStone with: add permissions: contents: read and id-token: write to the job. If this repository's GitHub account isn't connected to FactStone, give token instead (its secret may be empty)" : "only GitHub can say who a build is: give token, the workflow token from Containers > Workflows in FactStone" };
 }
 
 /** What was asked, from the command line or from a GitHub Action's inputs → { image, path, failOn } or null. */
@@ -286,7 +286,7 @@ async function main(argv, env = process.env) {
   const token = (env.INPUT_TOKEN || env.FACTSTONE_TOKEN || "").trim();
   if (token && env.GITHUB_ACTIONS) console.log(`::add-mask::${line(token)}`);
   const account = (env.INPUT_ACCOUNT || env.FACTSTONE_ACCOUNT || "").trim();
-  const signIn = signInOf({ token, account }, env);
+  const signIn = signInOf({ token, account, url }, env);
   // told before the scan, not after minutes of it
   const alone = unasked({ url, token, account, signIn }, env);
   if (alone?.stop) throw new Error(alone.why);

@@ -157,7 +157,8 @@ async function scan(dir, out, files = false, need = { vulns: true, secrets: true
   if (list) await say(`Syft lists the installed packages${need.licenses ? " and their licenses" : ""}${need.vulns ? ", and Grype checks each one for known vulnerabilities" : ""}`);
   if (list) await tried("syft", run([...box({}), "-e", "SYFT_CHECK_FOR_APP_UPDATE=false", ...mount(dir, "/in", true), ...mount(out, "/out"), ENGINES.syft.image, "scan", files ? "dir:/in" : "oci-dir:/in",
     // deep: a package is listed with the layer it came in, not only the last one that wrote the package database
-    ...(files ? [] : ["--scope", "deep-squashed"]), "-o", "syft-json=/out/syft.json", "-q"], SCAN_MS));
+    // and of a folder, what is installed in node_modules too: by itself Syft looks there in images alone, and a folder without a lock file looked clean
+    ...(files ? ["--select-catalogers", "+javascript-package-cataloger"] : ["--scope", "deep-squashed"]), "-o", "syft-json=/out/syft.json", "-q"], SCAN_MS));
   if (need.vulns && !errors.syft) await tried("grype", run(grypeOn(out), SCAN_MS));
   return { ...(await read(out, errors, { grype: need.vulns, gitleaks: need.secrets, syft: list })), layers };
 }

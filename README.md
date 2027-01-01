@@ -51,7 +51,7 @@ jobs:
 
 ### Your GitHub account is connected to FactStone
 
-No token is needed. In FactStone, open **Containers > Workflows** and press **Set up** beside the repository: FactStone writes the whole workflow file for you to copy. The scan step then has `account` in place of `token`:
+No token is needed. In FactStone, open **Containers > Workflows** and press **Set up** beside the repository: FactStone writes the whole workflow file for you to copy. The scan step then needs no `token`, only the job's permission:
 
 ```yaml
     permissions:
@@ -63,8 +63,9 @@ No token is needed. In FactStone, open **Containers > Workflows** and press **Se
         with:
           image: my-app:${{ github.sha }}
           url: https://factstone.example.com
-          account: 00000000-0000-0000-0000-000000000000
 ```
+
+GitHub says which repository runs, and FactStone knows whose it is. Only a workspace with several AWS accounts adds `account`, the id of the one whose policies judge the build.
 
 ### It isn't connected
 
@@ -74,7 +75,7 @@ No token is needed. In FactStone, open **Containers > Workflows** and press **Se
 
 With none of `url`, `account` and `token` the action works alone, by built-in rules: any secret stops the build, and so does a critical or high vulnerability that has a fix (`fail-on` changes the level). A pull request from a fork, or of Dependabot's, gets no secrets from GitHub, so it is judged that way too.
 
-With only some of them, or without the job's `id-token: write`, the step fails at once and says what is missing: a scan FactStone never hears of must not look like one that passed there.
+With a `url` and neither a `token` nor the job's `id-token: write`, or without the `url`, the step fails at once and says what is missing: a scan FactStone never hears of must not look like one that passed there.
 
 ## Inputs
 
@@ -83,7 +84,7 @@ With only some of them, or without the job's `id-token: write`, the step fails a
 | `image` | none | The local image to scan |
 | `path` | `.` | The folder to scan when no image is given |
 | `url` | none | Your FactStone API's https address |
-| `account` | none | Your account's id in FactStone, when the GitHub account is connected there |
+| `account` | found by FactStone | With several AWS accounts in FactStone: the id of the one that judges |
 | `token` | none | Your account's workflow token, when it isn't |
 | `fail-on` | `high` | Without FactStone: the lowest severity that stops the build |
 
